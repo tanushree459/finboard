@@ -1,6 +1,8 @@
 import type { CacheEntry, ApiKeyConfig } from '@/types';
 
 const CACHE_DURATION = 60 * 1000; // 1 minute default cache
+const MAX_RETRY_ATTEMPTS = 3;
+const BASE_RETRY_DELAY_MS = 500;
 
 // Rate limiting tracking per API key
 interface RateLimitEntry {
@@ -45,6 +47,14 @@ class ApiCache {
 }
 
 export const apiCache = new ApiCache();
+
+function isRetryableStatus(status: number): boolean {
+  return status === 408 || status === 429 || (status >= 500 && status < 600);
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 // Check and update rate limiting for an API key
 export function checkRateLimit(apiKey: ApiKeyConfig): { allowed: boolean; message?: string } {
@@ -236,33 +246,61 @@ export async function fetchApiData(
     }
   }
 
-  try {
-    const response = await fetch(finalUrl);
-    
-    if (!response.ok) {
-      if (response.status === 429) {
-        return { data: null, error: 'API rate limit exceeded. Please try again later.' };
+  let lastErrorMessage = 'Failed to fetch data';
+
+  for (let attempt = 1; attempt <= MAX_RETRY_ATTEMPTS; attempt++) {
+    try {
+      const response = await fetch(finalUrl);
+
+      if (!response.ok) {
+        if (response.status === 401 || response.status === 403) {
+          return { data: null, error: 'Invalid API key or unauthorized access.' };
+        }
+
+        if (isRetryableStatus(response.status)) {
+          lastErrorMessage =
+            response.status === 429
+              ? 'API rate limit exceeded. Please try again later.'
+              : `API error: ${response.status} ${response.statusText}`;
+
+          if (attempt < MAX_RETRY_ATTEMPTS) {
+            await delay(BASE_RETRY_DELAY_MS * 2 ** (attempt - 1));
+            continue;
+          }
+
+          return {
+            data: null,
+            error: `${lastErrorMessage} (after ${MAX_RETRY_ATTEMPTS} attempts)`
+          };
+        }
+
+        return { data: null, error: `API error: ${response.status} ${response.statusText}` };
       }
-      if (response.status === 401 || response.status === 403) {
-        return { data: null, error: 'Invalid API key or unauthorized access.' };
+
+      const data = await response.json();
+
+      // Cache the response
+      if (useCache) {
+        apiCache.set(cacheKey, data);
       }
-      return { data: null, error: `API error: ${response.status} ${response.statusText}` };
+
+      return { data };
+    } catch (error) {
+      lastErrorMessage = error instanceof Error ? error.message : 'Failed to fetch data';
+
+      if (attempt < MAX_RETRY_ATTEMPTS) {
+        await delay(BASE_RETRY_DELAY_MS * 2 ** (attempt - 1));
+        continue;
+      }
+
+      return {
+        data: null,
+        error: `${lastErrorMessage} (after ${MAX_RETRY_ATTEMPTS} attempts)`
+      };
     }
-    
-    const data = await response.json();
-    
-    // Cache the response
-    if (useCache) {
-      apiCache.set(cacheKey, data);
-    }
-    
-    return { data };
-  } catch (error) {
-    return { 
-      data: null, 
-      error: error instanceof Error ? error.message : 'Failed to fetch data' 
-    };
   }
+
+  return { data: null, error: `${lastErrorMessage} (after ${MAX_RETRY_ATTEMPTS} attempts)` };
 }
 
 // Tests API connection and returns flattened fields
