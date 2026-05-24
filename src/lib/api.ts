@@ -1,6 +1,8 @@
 import type { CacheEntry, ApiKeyConfig } from '@/types';
 
 const CACHE_DURATION = 60 * 1000; // 1 minute default cache
+const MAX_RETRIES = 3;
+const RETRY_DELAY = 1000; // 1 second
 
 // Rate limiting tracking per API key
 interface RateLimitEntry {
@@ -210,7 +212,17 @@ export function formatValue(
   return `${prefix || ''}${formatted}${suffix || ''}`;
 }
 
-// Fetches data from API with caching and optional API key
+// Helper function to check if a status code is retryable
+function isRetryableStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
+// Helper function to add exponential backoff delay
+async function delay(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+// Fetches data from API with retry logic, caching, and enhanced error handling
 export async function fetchApiData(
   url: string,
   useCache: boolean = true,
@@ -236,33 +248,59 @@ export async function fetchApiData(
     }
   }
 
-  try {
-    const response = await fetch(finalUrl);
-    
-    if (!response.ok) {
-      if (response.status === 429) {
-        return { data: null, error: 'API rate limit exceeded. Please try again later.' };
+  let lastError: Error | null = null;
+
+  // Retry loop with exponential backoff
+  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+    try {
+      const response = await fetch(finalUrl);
+      
+      if (!response.ok) {
+        // Handle specific error statuses
+        if (response.status === 429) {
+          if (attempt < MAX_RETRIES && isRetryableStatus(response.status)) {
+            const waitTime = attempt * RETRY_DELAY;
+            await delay(waitTime);
+            continue;
+          }
+          return { data: null, error: 'API rate limit exceeded. Please try again later.' };
+        }
+        if (response.status === 401 || response.status === 403) {
+          return { data: null, error: 'Invalid API key or unauthorized access.' };
+        }
+        if (isRetryableStatus(response.status) && attempt < MAX_RETRIES) {
+          const waitTime = attempt * RETRY_DELAY;
+          await delay(waitTime);
+          continue;
+        }
+        return { data: null, error: `API error: ${response.status} ${response.statusText}` };
       }
-      if (response.status === 401 || response.status === 403) {
-        return { data: null, error: 'Invalid API key or unauthorized access.' };
+      
+      const data = await response.json();
+      
+      // Cache the response
+      if (useCache) {
+        apiCache.set(cacheKey, data);
       }
-      return { data: null, error: `API error: ${response.status} ${response.statusText}` };
+      
+      return { data };
+    } catch (error) {
+      lastError = error instanceof Error ? error : new Error(String(error));
+      
+      // Retry on network errors if not the last attempt
+      if (attempt < MAX_RETRIES) {
+        const waitTime = attempt * RETRY_DELAY;
+        await delay(waitTime);
+        continue;
+      }
     }
-    
-    const data = await response.json();
-    
-    // Cache the response
-    if (useCache) {
-      apiCache.set(cacheKey, data);
-    }
-    
-    return { data };
-  } catch (error) {
-    return { 
-      data: null, 
-      error: error instanceof Error ? error.message : 'Failed to fetch data' 
-    };
   }
+
+  // Return last error after all retries exhausted
+  return { 
+    data: null, 
+    error: lastError?.message || 'Failed to fetch data after multiple retries' 
+  };
 }
 
 // Tests API connection and returns flattened fields
