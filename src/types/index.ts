@@ -4,6 +4,13 @@ export type WidgetType = 'card' | 'table' | 'chart';
 export type ChartType = 'line' | 'candlestick' | 'area';
 export type ThemeMode = 'light' | 'dark';
 
+// Type guards for runtime validation
+export interface TypeGuards {
+  isWidgetType(value: unknown): value is WidgetType;
+  isChartType(value: unknown): value is ChartType;
+  isThemeMode(value: unknown): value is ThemeMode;
+}
+
 export interface FieldConfig {
   path: string;        // JSON path to the field (e.g., "data.rates.USD")
   label: string;       // Display label
@@ -79,4 +86,19 @@ export interface DashboardTemplate {
   description: string;
   thumbnail?: string;
   config: Omit<DashboardConfig, 'id' | 'createdAt' | 'updatedAt'>;
+}
+
+// Validation result type for better error handling
+export interface ValidationResult<T> {
+  success: boolean;
+  data?: T;
+  errors?: string[];
+}
+
+// Type for API error responses
+export interface ApiErrorResponse {
+  code: string;
+  message: string;
+  statusCode: number;
+  timestamp: string;
 }
